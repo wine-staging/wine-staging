@@ -1,0 +1,500 @@
+From bf62da7eec48266c44db7c214df6455f3c208c1c Mon Sep 17 00:00:00 2001
+From: Ralf Habacker <ralf.habacker@freenet.de>
+Date: Fri, 20 Nov 2026 20:25:57 +0100
+Subject: [PATCH] ws2_32: Implement WSAIoctl(SIO_AF_UNIX_GETPEERPID)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Record current->process->id on sockets during listen() and connect(),
+track bound AF_UNIX sockets by their canonical Unix path, and pair peer
+PIDs between connecting and accepting sockets via a pending-peer queue on
+the listening socket. Expose the peer's Windows PID through a new
+socket_get_peer_pid server request backed by IOCTL_AFD_WINE_GETPEERPID.
+
+This approach was necessary because the AF_UNIX system calls “connect()”
+and “accept()” are executed by wineserver rather than directly by the
+Wine client processes, so SO_PEERCRED returns the PID of wineserver for
+the host socket instead of that of the actual Wine application.
+
+Wine-Bug: https://bugs.winehq.org/show_bug.cgi?id=60201
+---
+ dlls/ntdll/unix/socket.c |   6 ++
+ dlls/ws2_32/socket.c     |  12 +++
+ include/afunix.h         |   6 ++
+ include/wine/afd.h       |   1 +
+ server/sock.c            | 202 +++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 227 insertions(+)
+
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index cbeaea8fdf2..ab03db026f2 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -2416,6 +2416,12 @@ NTSTATUS sock_ioctl( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, void *apc
+             status = STATUS_BAD_DEVICE_TYPE;
+             break;
+ 
++        case IOCTL_AFD_WINE_GETPEERPID:
++            if (in_size) FIXME( "unexpected input size %u\n", in_size );
++
++            status = STATUS_BAD_DEVICE_TYPE;
++            break;
++
+         case IOCTL_AFD_WINE_GET_SO_BROADCAST:
+             return do_getsockopt( handle, io, SOL_SOCKET, SO_BROADCAST, out_buffer, out_size );
+ 
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index e5f38affaaa..b2b60315c4f 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -2528,6 +2528,7 @@ static const char *debugstr_wsaioctl(DWORD code)
+         IOCTL_NAME(SIO_TRANSLATE_HANDLE);
+         IOCTL_NAME(SIO_UDP_CONNRESET);
+         IOCTL_NAME(SIO_UDP_NETRESET);
++        IOCTL_NAME(SIO_AF_UNIX_GETPEERPID);
+     }
+ #undef IOCTL_NAME
+ 
+@@ -3021,6 +3022,17 @@ INT WINAPI WSAIoctl(SOCKET s, DWORD code, LPVOID in_buff, DWORD in_size, LPVOID
+         return ret ? -1 : 0;
+     }
+ 
++    case SIO_AF_UNIX_GETPEERPID:
++    {
++        DWORD ret;
++
++        ret = server_ioctl_sock( s, IOCTL_AFD_WINE_GETPEERPID, NULL, 0,
++                                 out_buff, out_size, ret_size, overlapped, completion );
++        if (!ret) *ret_size = sizeof(DWORD);
++        SetLastError( ret );
++        return ret ? -1 : 0;
++    }
++
+     default:
+         FIXME( "unimplemented ioctl %s\n", debugstr_wsaioctl( code ) );
+         /* fall through */
+diff --git a/include/afunix.h b/include/afunix.h
+index 0825941e6d7..8a248e9d423 100644
+--- a/include/afunix.h
++++ b/include/afunix.h
+@@ -33,4 +33,10 @@ typedef struct WS(sockaddr_un)
+     char sun_path[UNIX_PATH_MAX];
+ } SOCKADDR_UN, *PSOCKADDR_UN;
+ 
++#ifdef USE_WS_PREFIX
++#define SIO_AF_UNIX_GETPEERPID _WSAIOR(WS_IOC_VENDOR, 256)
++#else
++#define SIO_AF_UNIX_GETPEERPID _WSAIOR(IOC_VENDOR, 256)
++#endif
++
+ #endif /* _WS2AFUNIX_ */
+diff --git a/include/wine/afd.h b/include/wine/afd.h
+index 0ed37f679ed..46b550547c6 100644
+--- a/include/wine/afd.h
++++ b/include/wine/afd.h
+@@ -298,6 +298,7 @@ C_ASSERT( sizeof(struct afd_get_events_params) == 56 );
+ #define IOCTL_AFD_WINE_GET_IPV6_RECVECN                 WINE_AFD_IOC(309)
+ #define IOCTL_AFD_WINE_SET_IPV6_RECVECN                 WINE_AFD_IOC(310)
+ #define IOCTL_AFD_WINE_TCP_INITIAL_RTO                  WINE_AFD_IOC(311)
++#define IOCTL_AFD_WINE_GETPEERPID                       WINE_AFD_IOC(312)
+ 
+ struct afd_iovec
+ {
+diff --git a/server/sock.c b/server/sock.c
+index 0060d9d1f4c..d72be6d4a9c 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -49,6 +49,7 @@
+ #include <sys/time.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/ioctl.h>
+ #ifdef HAVE_SYS_FILIO_H
+ # include <sys/filio.h>
+@@ -232,6 +233,14 @@ struct bound_addr
+     int reuse_count;
+ };
+ 
++static struct list unix_bound_sockets = LIST_INIT( unix_bound_sockets );
++
++struct unix_pending_peer
++{
++    struct list  entry;
++    process_id_t win_pid;
++};
++
+ #define MAX_ICMP_HISTORY_LENGTH 8
+ 
+ #define MIN_RCVBUF 65536
+@@ -304,6 +313,13 @@ struct sock
+     unsigned int        reset : 1;   /* did we get a TCP reset? */
+     unsigned int        reuseaddr : 1; /* winsock SO_REUSEADDR option value */
+     unsigned int        exclusiveaddruse : 1; /* winsock SO_EXCLUSIVEADDRUSE option value */
++    process_id_t        win_pid;       /* PID of the process owning the socket */
++    process_id_t        peer_win_pid;  /* PID of the process at the other end */
++    char               *unix_full_path;
++    dev_t               unix_dev;
++    ino_t               unix_ino;
++    struct list         unix_bind_entry;
++    struct list         pending_peers;
+ };
+ 
+ static int is_tcp_socket( struct sock *sock )
+@@ -471,6 +487,105 @@ static void update_addr_usage( struct sock *sock, const union unix_sockaddr *add
+     sock->bound_addr[1] = register_bound_address( sock, &v4addr );
+ }
+ 
++static void init_unix_peers( struct sock *sock )
++{
++    sock->win_pid = 0;
++    sock->peer_win_pid = 0;
++    sock->unix_full_path = NULL;
++    sock->unix_dev = 0;
++    sock->unix_ino = 0;
++    list_init( &sock->unix_bind_entry );
++    list_init( &sock->pending_peers );
++}
++
++static void destroy_unix_peers( struct sock *sock)
++{
++    struct unix_pending_peer *peer, *next;
++
++    if (sock->unix_full_path)
++    {
++        list_remove( &sock->unix_bind_entry );
++        free( sock->unix_full_path );
++    }
++
++    LIST_FOR_EACH_ENTRY_SAFE( peer, next, &sock->pending_peers, struct unix_pending_peer, entry )
++    {
++        list_remove( &peer->entry );
++        free( peer );
++    }
++}
++
++static struct sock *find_unix_listener( const char *unix_full_path )
++{
++    struct sock *sock;
++    struct stat st;
++
++    if (!unix_full_path || stat( unix_full_path, &st ))
++        return NULL;
++
++    LIST_FOR_EACH_ENTRY( sock, &unix_bound_sockets, struct sock, unix_bind_entry )
++    {
++        if (sock->state == SOCK_LISTENING &&
++            sock->unix_full_path &&
++            sock->unix_dev == st.st_dev &&
++            sock->unix_ino == st.st_ino)
++            return sock;
++    }
++
++    return NULL;
++}
++
++static void link_unix_connect_peer( struct sock *client_sock, const char *unix_full_path )
++{
++    struct sock *listener;
++    struct unix_pending_peer *peer;
++
++    listener = find_unix_listener( unix_full_path );
++    if (!listener) return;
++
++    /* Client immediately gets the listener's win_pid */
++    client_sock->peer_win_pid = listener->win_pid;
++
++    /* Queue the client's win_pid for the listener's next accept() */
++    if ((peer = mem_alloc( sizeof(*peer) )))
++    {
++        peer->win_pid = client_sock->win_pid;
++        list_add_tail( &listener->pending_peers, &peer->entry );
++    }
++}
++
++static void pop_unix_connect_peer( struct sock *acceptsock, struct sock *sock )
++{
++    struct list *head;
++    struct unix_pending_peer *peer;
++
++    acceptsock->peer_win_pid = 0;
++
++    if ((head = list_head( &sock->pending_peers )))
++    {
++        peer = LIST_ENTRY( head, struct unix_pending_peer, entry );
++        acceptsock->peer_win_pid = peer->win_pid;
++        list_remove( &peer->entry );
++        free( peer );
++    }
++}
++
++static void register_unix_bound_socket( struct sock *sock, char *unix_full_path )
++{
++    struct stat st;
++
++    if (stat( unix_full_path, &st ))
++    {
++        free( unix_full_path );
++        return;
++    }
++
++    sock->unix_full_path = unix_full_path;
++    sock->unix_dev = st.st_dev;
++    sock->unix_ino = st.st_ino;
++    list_add_tail( &unix_bound_sockets, &sock->unix_bind_entry );
++}
++
+ static void sock_dump( struct object *obj, int verbose );
+ static struct fd *sock_get_fd( struct object *obj );
+ static int sock_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
+@@ -1776,6 +1891,7 @@ static void sock_destroy( struct object *obj )
+     free_async_queue( &sock->poll_q );
+     if (sock->event) release_object( sock->event );
+     if (sock->fd) release_object( sock->fd );
++    destroy_unix_peers ( sock );
+ }
+ 
+ static struct sock *create_socket(void)
+@@ -1830,6 +1946,7 @@ static struct sock *create_socket(void)
+     init_async_queue( &sock->poll_q );
+     memset( sock->errors, 0, sizeof(sock->errors) );
+     list_init( &sock->accept_list );
++    init_unix_peers( sock );
+     return sock;
+ }
+ 
+@@ -2193,6 +2310,9 @@ static struct sock *accept_socket( struct sock *sock )
+         }
+     }
+ 
++    acceptsock->win_pid = sock->win_pid;
++    pop_unix_connect_peer( acceptsock, sock );
++
+     clear_error();
+     sock->pending_events &= ~AFD_POLL_ACCEPT;
+     sock->reported_events &= ~AFD_POLL_ACCEPT;
+@@ -2242,6 +2362,7 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
+     acceptsock->wparam  = 0;
+     acceptsock->deferred = NULL;
+     acceptsock->connect_time = current_time;
++
+     fd_copy_completion( acceptsock->fd, newfd );
+     release_object( acceptsock->fd );
+     acceptsock->fd = newfd;
+@@ -2275,6 +2396,8 @@ static int accept_into_socket( struct sock *sock, struct sock *acceptsock )
+             }
+         }
+     }
++    acceptsock->win_pid = sock->win_pid;
++    pop_unix_connect_peer( acceptsock, sock );
+ 
+     clear_error();
+     sock->pending_events &= ~AFD_POLL_ACCEPT;
+@@ -2742,6 +2865,9 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ 
+         sock->state = SOCK_LISTENING;
+ 
++        sock->win_pid = current->process->id;
++        sock->peer_win_pid = 0;
++
+         /* a listening socket can no longer be accepted into */
+         allow_fd_caching( sock->fd );
+ 
+@@ -2758,6 +2884,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+         struct connect_req *req;
+         socklen_t unix_len;
+         int send_len, ret;
++        char *full_unix_path = NULL;
+ 
+         if (get_req_data_size() < sizeof(*params) ||
+             get_req_data_size() - sizeof(*params) < params->addr_len)
+@@ -2821,6 +2948,13 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+                 memcpy( unix_path, (char *)(params + 1) + params->addr_len, unix_path_len );
+                 unix_path[unix_path_len] = '\0';
+ 
++                if (!(full_unix_path = mem_alloc( unix_path_len + 1 )))
++                {
++                    free( unix_path );
++                    return;
++                }
++                memcpy( full_unix_path, unix_path, unix_path_len + 1 );
++
+                 base_name = strrchr(unix_path, '/');
+                 if (base_name)
+                 {
+@@ -2833,6 +2967,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+                 if (strlen( base_name ) >= sizeof(unix_addr.un.sun_path))
+                 {
+                     free( unix_path );
++                    free( full_unix_path );
+                     set_win32_error( WSAEINVAL );
+                     return;
+                 }
+@@ -2841,6 +2976,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+                 {
+                     set_error( sock_get_ntstatus( errno ) );
+                     free( unix_path );
++                    free( full_unix_path );
+                     return;
+                 }
+ 
+@@ -2865,6 +3001,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ 
+         if (!unix_len)
+         {
++            free( full_unix_path );
+             set_error( STATUS_INVALID_ADDRESS );
+             return;
+         }
+@@ -2913,6 +3050,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ 
+         if (ret < 0 && errno != EINPROGRESS)
+         {
++            free( full_unix_path );
+             set_error( sock_get_ntstatus( errno ) );
+             return;
+         }
+@@ -2934,6 +3072,14 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+         }
+         sock->bound = 1;
+ 
++        sock->win_pid = current->process->id;
++        if (sock->family == WS_AF_UNIX)
++        {
++            if (!ret || errno == EINPROGRESS)
++                link_unix_connect_peer( sock, full_unix_path );
++            free( full_unix_path );
++        }
++
+         if (!ret)
+         {
+             if (sock->type != WS_SOCK_DGRAM)
+@@ -3175,6 +3321,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+         socklen_t unix_len;
+         int v6only = 1;
+         int unix_path_len = 0;
++        char *full_unix_path = NULL;
+ 
+         /* the ioctl is METHOD_NEITHER, so ntdll gives us the output buffer as
+          * input */
+@@ -3212,6 +3359,13 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+                 memcpy( unix_path, (char *)(&params->addr) + sizeof(struct WS_sockaddr_un), unix_path_len );
+                 unix_path[unix_path_len] = '\0';
+ 
++                if (!(full_unix_path = mem_alloc( unix_path_len + 1 )))
++                {
++                    free( unix_path );
++                    return;
++                }
++                memcpy( full_unix_path, unix_path, unix_path_len + 1 );
++
+                 base_name = strrchr(unix_path, '/');
+                 if (base_name)
+                 {
+@@ -3224,6 +3378,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+                 if (strlen( base_name ) >= sizeof(unix_addr.un.sun_path))
+                 {
+                     free( unix_path );
++                    free( full_unix_path );
+                     set_win32_error( WSAEINVAL );
+                     return;
+                 }
+@@ -3231,6 +3386,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+                 if (chdir( unix_path ) == -1)
+                 {
+                     free( unix_path );
++                    free( full_unix_path );
+                     set_error( sock_get_ntstatus( errno ) );
+                     return;
+                 }
+@@ -3249,6 +3405,7 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ 
+         if (!unix_len)
+         {
++            free( full_unix_path );
+             set_error( STATUS_INVALID_ADDRESS );
+             return;
+         }
+@@ -3283,7 +3440,10 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ #endif
+ 
+         if (check_addr_usage( sock, &bind_addr, v6only ))
++        {
++            free( full_unix_path );
+             return;
++        }
+ 
+ #ifdef HAS_BLUETOOTH
+         if (unix_addr.rfcomm.rc_family == AF_BLUETOOTH
+@@ -3331,7 +3491,10 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+             {
+                 set_error( sock_get_ntstatus( errno ) );
+                 if (sock->family == WS_AF_UNIX && *params->addr.sa_data)
++                {
+                     fchdir(server_dir_fd);
++                    free( full_unix_path );
++                }
+                 return;
+             }
+         }
+@@ -3357,11 +3520,19 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+ 
+         update_addr_usage( sock, &bind_addr, v6only );
+ 
++        if (full_unix_path)
++        {
++            register_unix_bound_socket( sock, full_unix_path );
++            full_unix_path = NULL;
++        }
++
+         if (get_reply_max_size() >= sock->addr_len)
+             set_reply_data( &sock->addr, sock->addr_len );
+ 
+         if (sock->family == WS_AF_UNIX && *params->addr.sa_data)
++        {
+             fchdir(server_dir_fd);
++        }
+         return;
+     }
+ 
+@@ -3424,6 +3595,37 @@ static void sock_ioctl( struct fd *fd, ioctl_code_t code, struct async *async )
+         set_reply_data( &sock->peer_addr, sock->peer_addr_len );
+         return;
+ 
++    case IOCTL_AFD_WINE_GETPEERPID:
++        if (sock->family != WS_AF_UNIX)
++        {
++            set_error( STATUS_INVALID_DEVICE_REQUEST );
++            return;
++        }
++
++        if (sock->state == SOCK_LISTENING)
++        {
++            /* Should be STATUS_NOT_SUPPORTED, but this is caught by server_ioctl_file() as generic failure */
++            set_error( STATUS_NOT_IMPLEMENTED );
++            return;
++        }
++
++        if (sock->state != SOCK_CONNECTED &&
++            sock->state != SOCK_CONNECTING &&
++            sock->state != SOCK_CONNECTIONLESS)
++        {
++            set_error( STATUS_INVALID_CONNECTION );
++            return;
++        }
++
++        if (!sock->peer_win_pid)
++        {
++            set_error( STATUS_INVALID_CONNECTION );
++            return;
++        }
++
++        set_reply_data( &sock->peer_win_pid, sizeof(sock->peer_win_pid) );
++        return;
++
+     case IOCTL_AFD_WINE_DEFER:
+     {
+         const obj_handle_t *handle = get_req_data();
+-- 
+2.53.0
+

@@ -1,0 +1,107 @@
+From d9fcb97a796197b57f6317e4d599e1e4b44e1774 Mon Sep 17 00:00:00 2001
+From: Giang Nguyen <nen24t@gmail.com>
+Date: Fri, 28 Aug 2026 13:57:42 +0200
+Subject: [PATCH] ws2_32: assign a path for an AF_UNIX autobind
+
+bind() accepts an address as short as offsetof(sun_path), but then reads
+sun_path anyway, and passes the address on unchanged. Windows has no abstract
+Unix sockets - connect() rejects an address whose sun_path starts with '\0' -
+so a socket bound that way is one the caller can never reach: getsockname()
+hands back an empty path and the following connect() fails with WSAEINVAL.
+
+Assign a unique path under the temporary directory instead, so that the
+bind/listen/getsockname/connect/accept sequence a caller uses to build a socket
+pair works.
+
+Nothing removes the socket file when the socket goes away and process ids are
+reused, so an earlier run may have left the name behind; delete it first. That
+run cannot still hold it, its id is ours now, and reusing the name keeps the
+files from accumulating across runs.
+
+Kontakt 7 aborts without this: its statically linked ZeroMQ builds its signaling
+socket pair this way and turns the failed bind into a fatal errno_assert.
+
+Signed-off-by: Giang Nguyen <nen24t@gmail.com>
+---
+ dlls/ws2_32/socket.c | 49 +++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 42 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index d1b43113770..e5f38affaaa 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -1278,7 +1278,11 @@ int WINAPI bind( SOCKET s, const struct sockaddr *addr, int len )
+     IO_STATUS_BLOCK io;
+     HANDLE sync_event;
+     NTSTATUS status;
+-    const int bind_len = len;
++    const struct sockaddr *req_addr = addr;
++    /* The corresponding unix path is appended to a buffer with
++     * the structure sockaddr_un and can have a length of <= PATH_MAX */
++    struct sockaddr_un sun = { 0 };
++    int req_len = len;
+     char *unix_path = NULL;
+     int unix_varargs_size = 0;
+ 
+@@ -1347,13 +1351,44 @@ int WINAPI bind( SOCKET s, const struct sockaddr *addr, int len )
+ 
+     if (!(sync_event = get_sync_event())) return -1;
+ 
+-    if (addr->sa_family == AF_UNIX && *addr->sa_data)
++    if (addr->sa_family == AF_UNIX)
+     {
+-        /* The corresponding unix path is appended to a buffer with
+-         * the structure sockaddr_un and can have a length of <= PATH_MAX */
+-        struct sockaddr_un sun = { 0 };
+         WCHAR *sun_pathW;
+-        memcpy(&sun, addr, len);
++
++        memcpy( &sun, addr, min( len, (int)sizeof(sun) ));
++
++        if (len <= offsetof(struct sockaddr_un, sun_path))
++        {
++            /* An address carrying only sun_family requests an autobind. Windows
++             * has no abstract sockets, so it assigns a path; do the same, or
++             * getsockname() would hand the caller an address it cannot connect to. */
++            static LONG autobind_seq;
++            WCHAR pathW[MAX_PATH];
++            DWORD dir_len = GetTempPathW( ARRAY_SIZE(pathW), pathW );
++
++            if (!dir_len || dir_len + 40 >= ARRAY_SIZE(pathW))
++            {
++                SetLastError( WSAEFAULT );
++                return -1;
++            }
++            swprintf( pathW + dir_len, ARRAY_SIZE(pathW) - dir_len, L"wine-autobind-%08x-%08x.sock",
++                      (unsigned int)GetCurrentProcessId(),
++                      (unsigned int)InterlockedIncrement( &autobind_seq ) );
++            /* Nothing removes the socket file when the socket goes away, and process
++             * ids are reused, so a previous run may have left this name behind. Since
++             * that run cannot still hold it - its id is ours now - drop the stale file
++             * instead of failing with WSAEADDRINUSE. This also bounds how many of them
++             * can accumulate. */
++            DeleteFileW( pathW );
++            if (!WideCharToMultiByte( CP_ACP, 0, pathW, -1, sun.sun_path, sizeof(sun.sun_path), NULL, NULL ))
++            {
++                SetLastError( WSAEFAULT );
++                return -1;
++            }
++            req_addr = (const struct sockaddr *)&sun;
++            req_len = offsetof(struct sockaddr_un, sun_path) + strlen( sun.sun_path ) + 1;
++        }
++
+         if (strlen( sun.sun_path ))
+         {
+             sun_pathW = strdupAtoW( sun.sun_path );
+@@ -1383,7 +1418,7 @@ int WINAPI bind( SOCKET s, const struct sockaddr *addr, int len )
+     params->unknown = 0;
+     if (addr->sa_family == AF_UNIX)
+         memset( &params->addr, 0, len );
+-    memcpy( &params->addr, addr, bind_len );
++    memcpy( &params->addr, req_addr, req_len );
+     if (unix_path)
+         memcpy( (char *)&params->addr + len, unix_path, unix_varargs_size );
+ 
+-- 
+2.53.0
+

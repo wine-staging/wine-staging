@@ -1,0 +1,178 @@
+From c1fc5a022c3c655da7d0eadd93f173308825e393 Mon Sep 17 00:00:00 2001
+From: Ralf Habacker <ralf.habacker@freenet.de>
+Date: Sat, 28 Nov 2026 17:27:06 +0100
+Subject: [PATCH] ws2_32: Add "alternative path" variants for getpeerpid test
+
+All three variants are broken by issues in wine.
+---
+ dlls/ws2_32/tests/sock.c | 147 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 147 insertions(+)
+
+diff --git a/dlls/ws2_32/tests/sock.c b/dlls/ws2_32/tests/sock.c
+index 0f7554aa4b4..7d399b361ab 100644
+--- a/dlls/ws2_32/tests/sock.c
++++ b/dlls/ws2_32/tests/sock.c
+@@ -15664,6 +15664,108 @@ done:
+     DeleteFileA(path);
+ }
+ 
++static BOOL ConvertToVolumeGuidPathW(const wchar_t *inputPath, wchar_t *outBuffer, size_t outBufferChars)
++{
++    wchar_t fullPath[MAX_PATH];
++    wchar_t volumeMountPoint[MAX_PATH];
++    wchar_t volumeGuidPath[MAX_PATH];
++    DWORD fullLen;
++    size_t mountLen;
++    const wchar_t *relativeRemainder;
++    int written;
++
++    if (!inputPath || !outBuffer || outBufferChars == 0)
++    {
++        SetLastError(ERROR_INVALID_PARAMETER);
++        return FALSE;
++    }
++
++    /* Normalizes forward slashes ('/') to backslashes ('\') and resolves '.' / '..' */
++    fullLen = GetFullPathNameW(inputPath, MAX_PATH, fullPath, NULL);
++    if (fullLen == 0 || fullLen >= MAX_PATH)
++    {
++        if (fullLen >= MAX_PATH)
++            SetLastError(ERROR_FILENAME_EXCED_RANGE);
++        return FALSE;
++    }
++
++    if (!GetVolumePathNameW(fullPath, volumeMountPoint, MAX_PATH))
++    {
++        return FALSE;
++    }
++
++    if (!GetVolumeNameForVolumeMountPointW(volumeMountPoint, volumeGuidPath, ARRAYSIZE(volumeGuidPath)))
++    {
++        return FALSE;
++    }
++
++    mountLen = wcslen(volumeMountPoint);
++    relativeRemainder = fullPath + mountLen;
++
++    written = _snwprintf(outBuffer, outBufferChars, L"%s%s", volumeGuidPath, relativeRemainder);
++    if (written < 0 || (size_t)written >= outBufferChars)
++    {
++        SetLastError(ERROR_INSUFFICIENT_BUFFER);
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
++/*
++ * Maps an unused drive letter (from 'Z' down to 'D') to targetDirW,
++ * and writes "<Drive>:\<fileNameW>" into outPathW.
++ * Returns the assigned drive letter (e.g., L'Y') on success, or 0 on failure.
++ */
++static WCHAR CreateDosDeviceAliasW(const WCHAR *targetDirW, const WCHAR *fileNameW, WCHAR *outPathW, size_t outChars)
++{
++    DWORD drives = GetLogicalDrives();
++    WCHAR driveName[3] = { L'Z', L':', 0 };
++
++    for (; driveName[0] >= L'D'; driveName[0]--)
++    {
++        if (!(drives & (1 << (driveName[0] - L'A'))))
++        {
++            if (DefineDosDeviceW(0, driveName, targetDirW))
++            {
++                _snwprintf(outPathW, outChars, L"%s\\%s", driveName, fileNameW);
++                return driveName[0];
++            }
++        }
++    }
++    return 0;
++}
++
++static void RemoveDosDeviceAliasW(WCHAR driveLetter)
++{
++    WCHAR driveName[3] = { driveLetter, L':', 0 };
++    if (driveLetter)
++        DefineDosDeviceW(DDD_REMOVE_DEFINITION, driveName, NULL);
++}
++
++/*
++ * Converts "C:\users\ralf\AppData\Local\Temp\tmp.sock"
++ * into     "c:/users/ralf/aPPdATA/lOCAL/tEMP/TMP.SOCK"
++ * (swaps ASCII case and replaces '\' with '/').
++ */
++static void MakeAlternateWin32PathA(const char *src, char *dst, size_t dstSize)
++{
++    size_t i;
++    for (i = 0; i + 1 < dstSize && src[i]; i++)
++    {
++        char c = src[i];
++        if (c == '\\')
++            dst[i] = '/';
++        else if (c >= 'a' && c <= 'z')
++            dst[i] = c - ('a' - 'A');
++        else if (c >= 'A' && c <= 'Z')
++            dst[i] = c + ('a' - 'A');
++        else
++            dst[i] = c;
++    }
++    dst[i] = '\0';
++}
++
+ static void test_afunix(void)
+ {
+     SOCKET listener, client, server = 0;
+@@ -15842,6 +15944,51 @@ static void test_afunix(void)
+     {
+         test_afunix_peerpid( path, path );
+     }
++
++    /* blocked by https://bugs.winehq.org/show_bug.cgi?id=60887 */
++    if (enableGetPeerPidTests)
++    {
++        WCHAR volumePathW[MAX_PATH];
++        char client_path[sizeof(addr.sun_path)];
++
++        trace( "check guid path\n");
++        ConvertToVolumeGuidPathW(pathW, volumePathW, ARRAYSIZE(volumePathW));
++        WideCharToMultiByte(CP_UTF8, 0, volumePathW, -1, client_path, sizeof(addr.sun_path), NULL, NULL);
++        test_afunix_peerpid(path, client_path);
++    }
++
++    /* blocked by https://bugs.winehq.org/show_bug.cgi?id=60888 */
++    if (enableGetPeerPidTests)
++    {
++        WCHAR tempDirW[MAX_PATH], altPathW[MAX_PATH];
++        char client_path[sizeof(addr.sun_path)];
++        WCHAR aliasDrive;
++        size_t len;
++
++        trace( "check dos device path\n");
++        GetTempPathW(MAX_PATH, tempDirW);
++        /* Strip trailing backslash if present, as DefineDosDeviceW expects "C:\...\Temp" */
++        len = wcslen(tempDirW);
++        if (len > 3 && tempDirW[len - 1] == L'\\')
++            tempDirW[len - 1] = 0;
++
++        aliasDrive = CreateDosDeviceAliasW(tempDirW, L"tmp.sock", altPathW, ARRAYSIZE(altPathW));
++        if (aliasDrive)
++        {
++            WideCharToMultiByte(CP_UTF8, 0, altPathW, -1, client_path, sizeof(client_path), NULL, NULL);
++            test_afunix_peerpid(path, client_path);
++            RemoveDosDeviceAliasW(aliasDrive);
++        }
++    }
++
++    /* blocked by ... */
++    if(enableGetPeerPidTests)
++    {
++        char client_path[sizeof(addr.sun_path)];
++        trace( "check alternative path\n");
++        MakeAlternateWin32PathA(path, client_path, sizeof(client_path));
++        test_afunix_peerpid(path, client_path);
++    }
+ }
+ 
+ START_TEST( sock )
+-- 
+2.53.0
+

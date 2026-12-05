@@ -1,0 +1,89 @@
+From 79f5bd035657112ccda911b3c1e3c47a00f478f7 Mon Sep 17 00:00:00 2001
+From: Ralf Habacker <ralf.habacker@freenet.de>
+Date: Fri, 4 Dec 2026 10:29:35 +0100
+Subject: [PATCH] server: fixup for 'Allow for deletion of socket files'
+
+Check for AF_UNIX-related errors after opening only if the
+Unix file descriptor is invalid.
+
+Call `truncate()` only with an existing Unix file descriptor;
+with a Unix socket, this is meaningless and results in an
+error with status EINVAL.
+---
+ server/fd.c | 41 ++++++++++++++++++++++++++---------------
+ 1 file changed, 26 insertions(+), 15 deletions(-)
+
+diff --git a/server/fd.c b/server/fd.c
+index a53062fc24c..2fbb25494bb 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -1970,32 +1970,42 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+             break;
+         }
+     }
+-    /* POSIX requires that open(2) throws EOPNOTSUPP when `path` is a Unix
+-     * socket. *BSD throws EOPNOTSUPP in this case and the additional case of
+-     * O_SHLOCK or O_EXLOCK being passed when `path` resides on a filesystem
+-     * without lock support.
+-     *
+-     * Contrary to POSIX, Linux returns ENXIO in this case, so we also check
+-     * that error code here. */
+-    if (errno == EOPNOTSUPP || errno == ENXIO)
+-    {
+-        if (!stat(name, &st) && S_ISSOCK(st.st_mode) && (options & FILE_DELETE_ON_CLOSE))
+-            goto skip_open_fail;
+-    }
+ 
+     if (fd->unix_fd == -1)
+     {
++        int open_errno = errno;
++
+         /* check for trailing slash on file path */
+         if ((errno == ENOENT || (errno == ENOTDIR && !(options & FILE_DIRECTORY_FILE))) && name[strlen(name) - 1] == '/')
++        {
+             set_error( STATUS_OBJECT_NAME_INVALID );
++            goto error;
++        }
++
++        if (stat( name, &st ))
++        {
++            file_set_error();
++            goto error;
++        }
++
++        /* POSIX requires that open(2) throws EOPNOTSUPP when `path` is a Unix
++         * socket. BSD throws EOPNOTSUPP in this case and the additional case of
++         * O_SHLOCK or O_EXLOCK being passed when `path` resides on a filesystem
++         * without lock support. Contrary to POSIX, Linux returns ENXIO in this
++         * case, so we also check that error code here.
++         */
++        if ((open_errno == EOPNOTSUPP || open_errno == ENXIO) && S_ISSOCK(st.st_mode) && (options & FILE_DELETE_ON_CLOSE))
++            ; /* no error, go to regular deletion code path */
+         else
++        {
+             file_set_error();
+-        goto error;
++            goto error;
++        }
+     }
+ 
+-skip_open_fail:
+     fd->nt_name = dup_nt_name( root, nt_name, &fd->nt_namelen );
+     fd->unix_name = NULL;
++    /* st was set from the file name if the file could not be opened */
+     if (fd->unix_fd != -1)
+         fstat( fd->unix_fd, &st );
+ 
+@@ -2065,7 +2075,8 @@ skip_open_fail:
+                 set_error( STATUS_OBJECT_NAME_COLLISION );
+                 goto error;
+             }
+-            ftruncate( fd->unix_fd, 0 );
++            if (fd->unix_fd != -1)
++                ftruncate( fd->unix_fd, 0 );
+         }
+     }
+     else  /* special file */
+-- 
+2.53.0
+

@@ -1,0 +1,96 @@
+From 1419546f8a6c0655b8f4a6b08966023896e291d8 Mon Sep 17 00:00:00 2001
+From: Ralf Habacker <ralf.habacker@freenet.de>
+Date: Thu, 3 Dec 2026 17:51:34 +0100
+Subject: [PATCH] server: in open_fd() avoid additional call stat() after
+ failing open()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An additional stat() call was added for every failed open() call,
+including the frequent ENOENT errors. This affects a path that
+every file operation goes through. It would only be necessary
+for ENXIO or EOPNOTSUPP.
+
+Fixup for 'server: Allow for deletion of socket files’
+---
+ server/fd.c | 49 +++++++++++++++++++++++++++----------------------
+ 1 file changed, 27 insertions(+), 22 deletions(-)
+
+diff --git a/server/fd.c b/server/fd.c
+index 47955e32c12..333efc7cc2a 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -1982,42 +1982,47 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+             goto error;
+         }
+ 
+-        if (stat( name, &st ))
+-        {
+-            file_set_error();
+-            goto error;
+-        }
+-
+         /* POSIX requires that open(2) throws EOPNOTSUPP when `path` is a Unix
+          * socket. BSD throws EOPNOTSUPP in this case and the additional case of
+          * O_SHLOCK or O_EXLOCK being passed when `path` resides on a filesystem
+          * without lock support. Contrary to POSIX, Linux returns ENXIO in this
+          * case, so we also check that error code here.
+          */
+-        if ((open_errno == EOPNOTSUPP || open_errno == ENXIO) && S_ISSOCK(st.st_mode))
++        if (open_errno == EOPNOTSUPP || open_errno == ENXIO)
+         {
+-            /* Windows exposes a bound AF_UNIX socket as a reparse point: opening it
+-             * without FILE_OPEN_REPARSE_POINT fails with STATUS_IO_REPARSE_TAG_NOT_HANDLED,
+-             * and with the flag it yields a handle that only carries metadata, which is
+-             * what O_PATH gives us here.
+-             */
+-            if (options & FILE_DELETE_ON_CLOSE)
+-                ; /* no error, go to regular deletion code path */
+-            else if (!(options & FILE_OPEN_REPARSE_POINT))
++            if (stat( name, &st ))
+             {
+-                set_error( STATUS_IO_REPARSE_TAG_NOT_HANDLED );
++                file_set_error();
+                 goto error;
+             }
+-            else
++
++            errno = open_errno;
++
++            if (S_ISSOCK(st.st_mode))
+             {
+-#ifdef O_PATH
+-                fd->unix_fd = open( name, O_PATH );
+-                if (fd->unix_fd == -1)
+-#endif
++                /* Windows exposes a bound AF_UNIX socket as a reparse point: opening it
++                 * without FILE_OPEN_REPARSE_POINT fails with STATUS_IO_REPARSE_TAG_NOT_HANDLED,
++                 * and with the flag it yields a handle that only carries metadata, which is
++                 * what O_PATH gives us here.
++                 */
++                if (options & FILE_DELETE_ON_CLOSE)
++                    ; /* no error, go to regular deletion code path */
++                else if (!(options & FILE_OPEN_REPARSE_POINT))
+                 {
+-                    file_set_error();
++                    set_error( STATUS_IO_REPARSE_TAG_NOT_HANDLED );
+                     goto error;
+                 }
++                else
++                {
++#ifdef O_PATH
++                    fd->unix_fd = open( name, O_PATH );
++                    if (fd->unix_fd == -1)
++#endif
++                    {
++                        file_set_error();
++                        goto error;
++                    }
++                }
+             }
+         }
+         else
+-- 
+2.53.0
+
